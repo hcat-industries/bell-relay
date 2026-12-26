@@ -1,0 +1,15 @@
+{
+  "name": "bell-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bell Relay: self-hostable Relay for Bell, a fork of Talkalot with the Bell extension. Default name: Main.bell.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,15 @@
+services:
+  bell-relay:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      # Relay name. The main Bell One Relay is "Main.bell".
+      BELL_RELAY_NAME: "Main.bell"
+      # A self-hosted Relay can use its own name, for example "chat.bell.server".
+    volumes:
+      - bell-relay-data:/data
+
+volumes:
+  bell-relay-data:
