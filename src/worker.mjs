@@ -25,7 +25,10 @@ const SCHEMA = [
     password_hash TEXT NOT NULL,
     backup TEXT,
     created_at INTEGER NOT NULL,
-    is_admin INTEGER NOT NULL DEFAULT 0
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    recovery_key_hash TEXT,
+    recovery_salt TEXT,
+    recovery_wrapped_key TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS tokens (
     token_hash TEXT PRIMARY KEY,
@@ -112,6 +115,21 @@ async function ensureSchema(env) {
       for (const sql of SCHEMA) await env.DB.prepare(sql).run();
       try {
         await env.DB.prepare('ALTER TABLE accounts ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0').run();
+      } catch {
+        // Column already exists.
+      }
+      try {
+        await env.DB.prepare('ALTER TABLE accounts ADD COLUMN recovery_key_hash TEXT').run();
+      } catch {
+        // Column already exists.
+      }
+      try {
+        await env.DB.prepare('ALTER TABLE accounts ADD COLUMN recovery_salt TEXT').run();
+      } catch {
+        // Column already exists.
+      }
+      try {
+        await env.DB.prepare('ALTER TABLE accounts ADD COLUMN recovery_wrapped_key TEXT').run();
       } catch {
         // Column already exists.
       }
@@ -447,11 +465,14 @@ async function handleApi(request, env, url, now) {
     const salt = randomHex(16);
     const passwordHash = await hashPassword(password, salt);
     const token = await issueToken(env, username, now, false);
+    const recoveryKeyHash = typeof body.recoveryKeyHash === 'string' ? body.recoveryKeyHash.trim().slice(0, 128) : null;
+    const recoverySalt = typeof body.recoverySalt === 'string' ? body.recoverySalt.trim().slice(0, 128) : null;
+    const recoveryWrappedKey = typeof body.recoveryWrappedKey === 'string' ? body.recoveryWrappedKey.trim().slice(0, 4096) : null;
     try {
       await env.DB.batch([
         env.DB.prepare(
-          'INSERT INTO accounts (username, user_id, salt, password_hash, backup, created_at, is_admin) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        ).bind(username, userId, salt, passwordHash, JSON.stringify(body.backup), now, isAdmin ? 1 : 0),
+          'INSERT INTO accounts (username, user_id, salt, password_hash, backup, created_at, is_admin, recovery_key_hash, recovery_salt, recovery_wrapped_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).bind(username, userId, salt, passwordHash, JSON.stringify(body.backup), now, isAdmin ? 1 : 0, recoveryKeyHash, recoverySalt, recoveryWrappedKey),
         env.DB.prepare('INSERT INTO bundles (user_id, bundle, updated_at) VALUES (?, ?, ?)').bind(
           userId,
           JSON.stringify(body.bundle),
@@ -487,6 +508,54 @@ async function handleApi(request, env, url, now) {
       backup: account.backup ? JSON.parse(account.backup) : null,
       admin: account.is_admin === 1 || account.username === 'gabz',
     });
+  }
+
+  // POST /v1/auth/recover/verify (verify recovery key, return old backup)
+  if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'recover' && parts[3] === 'verify' && parts.length === 4) {
+    if (method !== 'POST') return json(405, { error: 'Method not allowed' });
+    const body = await readJson(request);
+    if (!isPlainObject(body)) return json(400, { error: 'Body must be an object' });
+    const username = normalizeUsername(body.username);
+    const recoveryKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
+    if (!username || !recoveryKey) return json(400, { error: 'Username and recovery key are required' });
+    const account = await env.DB.prepare('SELECT * FROM accounts WHERE username = ?').bind(username).first();
+    if (!account || !account.recovery_key_hash) return json(401, { error: 'Recovery is not set up for this account' });
+    const hash = await sha256Hex(recoveryKey);
+    if (!safeEqualHex(hash, account.recovery_key_hash)) return json(401, { error: 'Wrong recovery key' });
+    return json(200, {
+      ok: true,
+      username: account.username,
+      userId: account.user_id,
+      backup: account.backup ? JSON.parse(account.backup) : null,
+      recoveryWrappedKey: account.recovery_wrapped_key || null,
+      recoverySalt: account.recovery_salt || null,
+      admin: account.is_admin === 1 || account.username === 'gabz',
+    });
+  }
+
+  // POST /v1/auth/recover/complete (set new password, return token)
+  if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'recover' && parts[3] === 'complete' && parts.length === 4) {
+    if (method !== 'POST') return json(405, { error: 'Method not allowed' });
+    const body = await readJson(request);
+    if (!isPlainObject(body)) return json(400, { error: 'Body must be an object' });
+    const username = normalizeUsername(body.username);
+    const recoveryKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
+    const newPassword = typeof body.password === 'string' ? body.password : '';
+    if (!username || !recoveryKey || newPassword.length < 4) return json(400, { error: 'Username, recovery key and a 4+ char password are required' });
+    const account = await env.DB.prepare('SELECT * FROM accounts WHERE username = ?').bind(username).first();
+    if (!account || !account.recovery_key_hash) return json(401, { error: 'Recovery is not set up for this account' });
+    const hash = await sha256Hex(recoveryKey);
+    if (!safeEqualHex(hash, account.recovery_key_hash)) return json(401, { error: 'Wrong recovery key' });
+    const backupError = validateBackup(body.backup);
+    if (backupError) return json(400, { error: backupError });
+    const salt = randomHex(16);
+    const passwordHash = await hashPassword(newPassword, salt);
+    const token = await issueToken(env, username, now);
+    await env.DB.batch([
+      env.DB.prepare('UPDATE accounts SET salt = ?, password_hash = ?, backup = ? WHERE username = ?').bind(salt, passwordHash, JSON.stringify(body.backup), username),
+      env.DB.prepare('INSERT INTO tokens (token_hash, username, at) VALUES (?, ?, ?)').bind(token.tokenHash, username, now),
+    ]);
+    return json(200, { ok: true, username: account.username, userId: account.user_id, token: token.raw, admin: account.is_admin === 1 || account.username === 'gabz' });
   }
 
   // POST /v1/auth/logout

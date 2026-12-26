@@ -338,6 +338,9 @@ export function createRelay(options = {}) {
         salt,
         passwordHash: makePasswordVerifier(password, salt),
         backup: body.backup,
+        recoveryKeyHash: typeof body.recoveryKeyHash === 'string' ? body.recoveryKeyHash.trim().slice(0, 128) : null,
+        recoverySalt: typeof body.recoverySalt === 'string' ? body.recoverySalt.trim().slice(0, 128) : null,
+        recoveryWrappedKey: typeof body.recoveryWrappedKey === 'string' ? body.recoveryWrappedKey.trim().slice(0, 4096) : null,
         createdAt: now,
         admin: Object.keys(state.accounts).length === 0 || username === 'gabz',
       };
@@ -368,6 +371,52 @@ export function createRelay(options = {}) {
         backup: account.backup ?? null,
         admin: account.admin === true || account.username === 'gabz',
       });
+    }
+
+    // POST /v1/auth/recover/verify
+    if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'recover' && parts[3] === 'verify' && parts.length === 4) {
+      if (method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+      const body = await readBody(req);
+      if (!isPlainObject(body)) return send(res, 400, { error: 'Body must be an object' });
+      const username = normalizeUsername(body.username);
+      const recoveryKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
+      const account = state.accounts[username];
+      if (!account || !account.recoveryKeyHash) return send(res, 401, { error: 'Recovery is not set up for this account' });
+      const hash = createHash('sha256').update(recoveryKey).digest('hex');
+      if (hash !== account.recoveryKeyHash) return send(res, 401, { error: 'Wrong recovery key' });
+      return send(res, 200, {
+        ok: true,
+        username: account.username,
+        userId: account.userId,
+        backup: account.backup ?? null,
+        recoveryWrappedKey: account.recoveryWrappedKey ?? null,
+        recoverySalt: account.recoverySalt ?? null,
+        admin: account.admin === true || account.username === 'gabz',
+      });
+    }
+
+    // POST /v1/auth/recover/complete
+    if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'recover' && parts[3] === 'complete' && parts.length === 4) {
+      if (method !== 'POST') return send(res, 405, { error: 'Method not allowed' });
+      const body = await readBody(req);
+      if (!isPlainObject(body)) return send(res, 400, { error: 'Body must be an object' });
+      const username = normalizeUsername(body.username);
+      const recoveryKey = typeof body.recoveryKey === 'string' ? body.recoveryKey.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const account = state.accounts[username];
+      if (!account || !account.recoveryKeyHash) return send(res, 401, { error: 'Recovery is not set up for this account' });
+      const hash = createHash('sha256').update(recoveryKey).digest('hex');
+      if (hash !== account.recoveryKeyHash) return send(res, 401, { error: 'Wrong recovery key' });
+      if (password.length < 4) return send(res, 400, { error: 'Password must be at least 4 characters' });
+      const backupError = validateBackup(body.backup);
+      if (backupError) return send(res, 400, { error: backupError });
+      const salt = randomBytes(16).toString('hex');
+      account.salt = salt;
+      account.passwordHash = makePasswordVerifier(password, salt);
+      account.backup = body.backup;
+      const token = issueToken(username, now);
+      persist();
+      return send(res, 200, { ok: true, username: account.username, userId: account.userId, token, admin: account.admin === true || account.username === 'gabz' });
     }
 
     // POST /v1/auth/logout
